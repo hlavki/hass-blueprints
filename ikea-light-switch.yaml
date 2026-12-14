@@ -1,5 +1,5 @@
 blueprint:
-  name: IKEA Switch to Light via zigbee2mqtt [hlavki]
+  name: "Z2M - IKEA remote: toggle and smooth dimming"
   description: >-
     Controls lights with an IKEA remote paired to Zigbee2MQTT: TRADFRI on/off
     switch (E1743), RODRET (E2201), or the up/down buttons of a STYRBAR
