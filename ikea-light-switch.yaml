@@ -1,9 +1,27 @@
 blueprint:
   name: IKEA Switch to Light via zigbee2mqtt [hlavki]
-  description: "Updated to Z2M v2. Controls a light with a given TRADFRI on/off switch.
-    \n\nShort Button press will toggle light for both Buttons (helpfull in darkness)
-    \n\n Mode set to restart is mandatory for stop after long press to work."
+  description: >-
+    Controls lights with an IKEA remote paired to Zigbee2MQTT: TRADFRI on/off
+    switch (E1743), RODRET (E2201), or the up/down buttons of a STYRBAR
+    (E2001/E2002).
+
+
+    **Short press**: either button toggles the light (handy in the dark), or
+    pick "up = on, down = off".
+
+
+    **Hold**: smooth dimming done by the bulbs themselves (Zigbee level
+    move), stopped when the button is released. One message per bulb per
+    hold instead of a stream of brightness steps from Home Assistant. Holding
+    up turns an off light on from minimum; holding down stops at minimum.
+
+
+    The lights must be Zigbee2MQTT devices. Home Assistant light groups,
+    devices and areas made of them work too.
   domain: automation
+  homeassistant:
+    min_version: 2024.10.0
+  source_url: https://raw.githubusercontent.com/hlavki/hass-blueprints/refs/heads/main/ikea-light-switch.yaml
   input:
     source_switch_action:
       name: IKEA Switch
@@ -20,10 +38,74 @@ blueprint:
       description: the light you want to control.
       selector:
         target: {}
-  source_url: https://raw.githubusercontent.com/hlavki/hass-blueprints/refs/heads/main/ikea-light-switch.yaml
-alias: IKEA Switch to Light via z2m-v2
-description: ''
-mode: restart
+    short_press:
+      name: Short press
+      description: What a short press of the up (I) and down (O) buttons does.
+      default: toggle
+      selector:
+        select:
+          options:
+          - label: Both buttons toggle the light
+            value: toggle
+          - label: Up (I) turns on, down (O) turns off
+            value: on_off
+    dim_rate:
+      name: Dimming speed
+      description: >-
+        Brightness units per second (0-254 scale) while a button is held.
+        80 takes about 3 s from minimum to full; IKEA remotes bound directly
+        to a bulb use 83.
+      default: 80
+      selector:
+        number:
+          min: 10
+          max: 254
+          step: 1
+          mode: slider
+    base_topic:
+      name: Zigbee2MQTT base topic
+      default: zigbee2mqtt
+      selector:
+        text: {}
+mode: queued
+max: 10
+max_exceeded: silent
+variables:
+  target_light: !input target_light
+  short_press: !input short_press
+  dim_rate: !input dim_rate
+  base_topic: !input base_topic
+  # light entities behind the target: entities (light groups expanded),
+  # devices and areas
+  lights: >-
+    {%- set ns = namespace(ids=[]) -%}
+    {%- set e = target_light.get('entity_id') or [] -%}
+    {%- set ns.ids = ns.ids + ([e] if e is string else e) -%}
+    {%- set ds = target_light.get('device_id') or [] -%}
+    {%- for d in ([ds] if ds is string else ds) -%}
+      {%- set ns.ids = ns.ids + device_entities(d) -%}
+    {%- endfor -%}
+    {%- set areas = target_light.get('area_id') or [] -%}
+    {%- for a in ([areas] if areas is string else areas) -%}
+      {%- set ns.ids = ns.ids + area_entities(a) -%}
+    {%- endfor -%}
+    {{ expand(ns.ids) | selectattr('domain', 'eq', 'light')
+       | map(attribute='entity_id') | unique | list }}
+  # <base_topic>/<IEEE address>/set of every Zigbee2MQTT bulb among them;
+  # the IEEE address keeps working when a device is renamed in Zigbee2MQTT
+  topics: >-
+    {%- set ns = namespace(t=[]) -%}
+    {%- for l in lights -%}
+      {%- set d = device_id(l) -%}
+      {%- if d -%}
+        {%- for i in device_attr(d, 'identifiers') or [] -%}
+          {%- if i[0] == 'mqtt' and i[1] is match('zigbee2mqtt_0x') -%}
+            {%- set ns.t = ns.t + [base_topic ~ '/' ~ i[1][12:] ~ '/set'] -%}
+          {%- endif -%}
+        {%- endfor -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {{ ns.t | unique | list }}
 triggers:
 - domain: mqtt
   trigger: device
@@ -55,58 +137,64 @@ triggers:
   type: action
   subtype: brightness_stop
   id: brightness_stop
+conditions: []
 actions:
 - choose:
   - conditions:
     - condition: trigger
+      id: 'on'
+    - "{{ short_press == 'on_off' }}"
+    sequence:
+    - action: light.turn_on
+      target: !input target_light
+  - conditions:
+    - condition: trigger
+      id: 'off'
+    - "{{ short_press == 'on_off' }}"
+    sequence:
+    - action: light.turn_off
+      target: !input target_light
+  - conditions:
+    - condition: trigger
       id:
       - 'on'
-    sequence:
-    - service: light.toggle
-      data: {}
-      target: !input target_light
-  - conditions:
-    - condition: trigger
-      id:
       - 'off'
     sequence:
-    - service: light.toggle
-      data: {}
+    - action: light.toggle
       target: !input target_light
   - conditions:
     - condition: trigger
-      id:
-      - brightness_move_up
+      id: brightness_move_up
     sequence:
     - repeat:
+        for_each: '{{ topics }}'
         sequence:
-        - service: light.turn_on
+        # _onoff: holding up while the light is off fades it up from minimum
+        - action: mqtt.publish
           data:
-            brightness_step_pct: 5
-            transition: 0.2
-          target: !input target_light
-        - delay:
-            hours: 0
-            minutes: 0
-            seconds: 0
-            milliseconds: 200
-        count: 50
+            topic: '{{ repeat.item }}'
+            payload: '{"brightness_move_onoff": {{ dim_rate | int }}}'
   - conditions:
     - condition: trigger
-      id:
-      - brightness_move_down
+      id: brightness_move_down
     sequence:
     - repeat:
+        for_each: '{{ topics }}'
         sequence:
-        - service: light.turn_on
+        # plain move (not _onoff): stops at minimum instead of switching off
+        - action: mqtt.publish
           data:
-            transition: 0.2
-            brightness_step_pct: -5
-          target: !input target_light
-        - delay:
-            hours: 0
-            minutes: 0
-            seconds: 0
-            milliseconds: 200
-        count: 50
-conditions: []
+            topic: '{{ repeat.item }}'
+            payload: '{"brightness_move": -{{ dim_rate | int }}}'
+  - conditions:
+    - condition: trigger
+      id: brightness_stop
+    sequence:
+    - repeat:
+        for_each: '{{ topics }}'
+        sequence:
+        # Zigbee2MQTT reads the new level back from the bulb after a stop
+        - action: mqtt.publish
+          data:
+            topic: '{{ repeat.item }}'
+            payload: '{"brightness_move": "stop"}'
